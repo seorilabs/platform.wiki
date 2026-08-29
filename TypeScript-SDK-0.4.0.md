@@ -4,7 +4,7 @@
 
 - package: `@seorilabs/platform-sdk@0.4.0`
 - tag: [`sdk-ts-v0.4.0`](https://github.com/seorilabs/platform/tree/sdk-ts-v0.4.0/packages/sdk-ts)
-- release: [GitHub Release](https://github.com/seorilabs/platform/releases/tag/sdk-ts-v0.4.0)
+- tarball: 통합 릴리스 [`v0.6.7`](https://github.com/seorilabs/platform/releases/tag/v0.6.7)의 `seorilabs-platform-sdk-0.4.0.tgz` — sha256 `8d7151f6ec7ff0c0fe8c9fe6fee2e6aa5a1158bd394dc03cc09a4e40f5a6abd7`
 - 기준 commit: `64abc0f580be08b2fcbd75da1b484fc748683711`
 
 ## 주요 변경
@@ -70,6 +70,8 @@ heartbeat에는 익명 session ID, 증가 sequence, `platform`, 선택적 `appVe
 ## 0.3.0에서 이동
 
 ```bash
+pnpm add https://github.com/seorilabs/platform/releases/download/v0.6.7/seorilabs-platform-sdk-0.4.0.tgz
+# 또는 GitHub Packages
 pnpm add @seorilabs/platform-sdk@0.4.0
 ```
 
