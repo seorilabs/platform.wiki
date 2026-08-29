@@ -12,6 +12,17 @@ SDK를 붙이려면 먼저 `appId`가 있어야 합니다. 앱 레지스트리�
 
 3번이 빠지면 `app_unknown`이 계속 납니다. 실제로 겪은 사고가 README에 적혀 있습니다.
 
+```mermaid
+flowchart LR
+  A["registry/apps/app-id.json<br/>PR"] --> B["CI — regsync --dry-run<br/>스키마 검증 · 미지 키 거부"]
+  B --> C["main 병합"]
+  C --> D["메인테이너가 regsync 실행"]
+  D --> E[("Firestore apps/app-id")]
+  E --> F["런타임 캐시<br/>TTL 60초"]
+  F --> G["SDK 호출 허용"]
+  C -.->|regsync 누락| H["파일만 바뀌고 런타임은 옛 값<br/>app_unknown 계속"]
+```
+
 ## 최소 항목
 
 ```jsonc

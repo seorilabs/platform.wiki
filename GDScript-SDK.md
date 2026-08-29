@@ -121,6 +121,50 @@ platform.sign_in({"kind": "firebase-id-token", "value": id_token},
 | `session_changed` 시그널 | 세션이 바뀔 때. 로그아웃이면 빈 Dictionary |
 | `with_token(cb)` | 유효한 토큰으로 콜백. 만료 60초 전부터 선제 refresh |
 
+### 세션 발급과 갱신
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant App as 앱
+  participant FB as Firebase Auth
+  participant SDK as Platform SDK
+  participant API as platform-api
+  participant FS as Firestore
+  App->>FB: 로그인
+  FB-->>App: ID 토큰
+  App->>SDK: sign_in kind firebase-id-token
+  SDK->>API: POST /v1/auth/session — X-Seori-App 헤더
+  API->>API: 레지스트리에서 앱 조회 · paused면 403
+  API->>API: ID 토큰 서명 · aud · iss · exp 검증
+  API->>FS: 차단 목록 확인
+  API->>FS: app_id + uid → platform_user_id 매핑 · 없으면 생성
+  API-->>SDK: platformToken · refreshToken · supportCode · config
+  SDK->>SDK: 세션과 자격증명 보관 · session_changed 발신
+  SDK-->>App: 콜백 — ok · result
+```
+
+```mermaid
+sequenceDiagram
+  participant App as 앱
+  participant SDK as Platform SDK
+  participant API as platform-api
+  App->>SDK: with_token 또는 인증이 필요한 호출
+  SDK->>SDK: expiresAt까지 60초 미만인가
+  alt 아직 유효
+    SDK-->>App: 저장된 platformToken으로 진행
+  else 만료 임박 — 동시 호출도 refresh는 한 번
+    SDK->>API: POST /v1/auth/refresh — refreshToken
+    alt 200
+      API-->>SDK: 새 세션
+      SDK->>SDK: 저장 후 진행
+    else 401 또는 403
+      SDK->>API: 보관한 자격증명으로 POST /v1/auth/session 재로그인
+      Note over SDK: IAP 경로는 첫 401 session_expired에만<br/>refresh 후 한 번 replay하고 재로그인하지 않는다
+    end
+  end
+```
+
 ### Firebase 계정이 아직 없을 때 — custom token bridge
 
 ```gdscript
@@ -152,6 +196,62 @@ identity.configure({
 var who: Dictionary = await identity.ensure_identity()
 ```
 
+어댑터가 하는 일 전체입니다. 저장된 신원이 있으면 Firebase refresh token으로 바로 가고,
+처음이면 플랫폼 custom token을 거칩니다.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant App as 게임
+  participant AD as firebase_identity_adapter
+  participant SDK as SeoriPlatformClient
+  participant API as platform-api
+  participant FB as Firebase Auth REST
+  App->>AD: ensure_identity
+  AD->>AD: user 저장소에서 uid · refresh token 로드
+  alt 저장된 신원이 있다
+    AD->>FB: refresh token으로 ID 토큰 갱신
+  else 처음이다
+    AD->>SDK: create_firebase_custom_token — App Check 토큰
+    SDK->>API: POST /v1/auth/firebase-custom-token — no_retry
+    API-->>SDK: firebaseCustomToken · appUserId
+    SDK-->>AD: 콜백
+    AD->>FB: signInWithCustomToken
+    FB-->>AD: ID 토큰 · refresh token
+    AD->>AD: uid와 refresh token만 원자적으로 저장
+  end
+  AD->>SDK: sign_in kind firebase-id-token
+  SDK->>API: POST /v1/auth/session
+  API-->>SDK: 세션
+  AD-->>App: identity — 실패하면 fail-closed
+```
+
+### AppsInToss 로그인
+
+Firebase ID 토큰이 없습니다. `appLogin()` 결과를 `ait-login`으로 넘기면 서버가 Toss
+Login API와 mTLS로 교환합니다. 이 자격증명은 `iap`·`ads` 역할에만 있으므로
+`auth_base_url`을 그쪽으로 지정합니다.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant App as 앱 — AppsInToss
+  participant AIT as AppsInToss SDK
+  participant SDK as Platform SDK
+  participant IAP as platform-iap 또는 platform-ads
+  participant TOSS as Toss Login API
+  App->>AIT: appLogin
+  AIT-->>App: authorization code · referrer
+  App->>SDK: sign_in kind ait-login · referrer
+  SDK->>IAP: POST /v1/auth/session
+  IAP->>TOSS: mTLS로 code 교환
+  TOSS-->>IAP: 사용자 식별자
+  IAP->>IAP: 앱 범위 platform_user 매핑
+  IAP-->>SDK: 세션 — isLinkedAccount true
+  SDK-->>App: 콜백 — ok · result
+  Note over SDK,IAP: mTLS 자격증명이 iap · ads 역할에만 있어<br/>세션 발급 host를 그쪽으로 지정한다
+```
+
 ## 이벤트
 
 ```gdscript
@@ -173,6 +273,27 @@ platform.flush_events()   # 백그라운드 진입, 종료 전
 
 GA4를 대체하지 않고 병행합니다. GA4는 마케팅·잔존율, 플랫폼은 운영·CS·결제 근거입니다.
 **이벤트명을 한쪽만 바꾸지 않습니다.**
+
+```mermaid
+sequenceDiagram
+  participant App as 앱
+  participant SDK as Platform SDK — Events
+  participant OB as Outbox
+  participant ING as platform-ingest
+  App->>SDK: track name · params
+  SDK->>SDK: allowlist 확인 · 파라미터 정규화 · eventId 부여
+  SDK->>SDK: 버퍼에 추가 — 던지지 않는다
+  alt 배치 도달 · 주기 · flush_events 호출
+    SDK->>OB: 이전 실패분 drain
+    SDK->>ING: POST /v1/events — 최대 20건 · 세션 토큰은 있으면
+    alt 성공
+      ING-->>SDK: ok
+    else 실패
+      SDK->>OB: 배치 보관 — 최대 500건
+      Note over OB: 다음 flush에 다시 시도
+    end
+  end
+```
 
 ## 결제 (IAP)
 
@@ -213,6 +334,58 @@ platform.account_references(func(res):
 )
 ```
 
+구매 전 계정 참조부터 완료 처리까지의 전체 흐름입니다.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant App as 앱
+  participant SDK as Platform SDK
+  participant MK as 마켓 SDK
+  participant IAP as platform-iap
+  participant MAPI as 마켓 API
+  participant FS as 원장 Firestore
+  App->>SDK: account_references
+  SDK->>IAP: GET /v1/iap/account-references
+  IAP-->>SDK: HMAC 계정 참조
+  App->>MK: 구매 요청 — obfuscatedAccountId · appAccountToken
+  MK-->>App: purchaseToken · transactionId · orderId
+  App->>SDK: verify_purchase platform · product_id · token
+  SDK->>IAP: POST /v1/iap/verify — 일반 재시도 없음
+  IAP->>IAP: 마켓 검증기 선택 · SKU를 entitlement로 변환
+  IAP->>MAPI: 구매 확인
+  MAPI-->>IAP: 거래 상태
+  IAP->>IAP: 계정 바인딩 검증 — 불일치는 신호로 기록하고 지급은 막지 않는다
+  IAP->>FS: 트랜잭션 — 지급 · 보류 · 회수
+  IAP->>MAPI: 완료 처리 — Play consume 등 · 실패해도 지급 유지
+  IAP-->>SDK: status · entitlements · granted 또는 alreadyGranted · completion
+  SDK-->>App: 콜백 — ok · result
+  opt completion.action이 none이 아니면
+    App->>MK: 마켓 쪽 마무리 — AppsInToss 지급 완료 등
+  end
+```
+
+환불은 마켓 웹훅으로 서버에 먼저 도착합니다. 앱은 다음 시작 때 `list_entitlements`로
+서버가 아는 최종 상태를 받아 반영합니다.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant MAPI as App Store 또는 Google Play
+  participant IAP as platform-iap
+  participant FS as 원장 Firestore
+  participant App as 앱
+  participant SDK as Platform SDK
+  MAPI->>IAP: 환불 알림 — Apple JWS 또는 Play RTDN
+  IAP->>IAP: 서명 · OIDC 검증
+  IAP->>FS: 기존 소유자의 entitlement 회수 — 알림만으로 신규 지급은 없다
+  Note over App,SDK: 다음 앱 시작
+  App->>SDK: list_entitlements
+  SDK->>IAP: GET /v1/iap/entitlements
+  IAP-->>SDK: 서버가 아는 최종 상태
+  SDK-->>App: entitlements — 환불분 제외
+```
+
 ## Remote Config
 
 ```gdscript
@@ -230,6 +403,23 @@ platform.is_sdk_blocked()
 `fetch_config`는 **항상 `ok: true`**입니다. 실패하면 마지막 캐시, 그것도 없으면 열린
 기본값을 돌려줍니다. 설정 조회 실패가 앱 시작을 막으면 서버 장애가 전체 중단으로
 번집니다. `config_changed` 시그널로 갱신을 받을 수 있습니다.
+
+```mermaid
+flowchart TD
+  A["config 조회"] --> B{"캐시가 TTL 안인가"}
+  B -->|예| C["캐시 반환"]
+  B -->|아니오| D["GET /v1/config — appVersion · platform · locale"]
+  D --> E{"성공"}
+  E -->|예| F["캐시 갱신 후 반환"]
+  E -->|아니오| G{"이전 캐시가 있는가"}
+  G -->|예| H["마지막 캐시 반환"]
+  G -->|아니오| I["열린 기본값 반환 — 차단 없음"]
+  F --> J{"sdk.status blocked<br/>또는 maintenance.active"}
+  H --> J
+  I --> J
+  J -->|예| K["앱이 차단 · 점검 화면 표시"]
+  J -->|아니오| L["정상 진행"]
+```
 
 ## 광고 — reward claim
 
@@ -273,12 +463,117 @@ rewards.discard_unsettled_claim(local_claim_id)
 로컬에 보존합니다. 이미 로컬 정산 후 ack 대기열에 든 claim은 폐기하지 않습니다.
 광고 unit, placement, reward 범위는 앱 레지스트리가 원장입니다.
 
+### claim 상태
+
+```mermaid
+stateDiagram-v2
+  [*] --> accepted: claim 생성
+  accepted --> confirmed: AdMob SSV 콜백 — server_verified
+  accepted --> confirmed: confirm — client_confirmed · AppsInToss만
+  accepted --> expired: expiresAt 경과
+  confirmed --> delivered: ack — 로컬 지급 완료 후
+  delivered --> [*]
+  expired --> [*]
+```
+
+### AdMob — 어댑터가 소유하는 흐름
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant App as 게임
+  participant AD as rewarded_claim_adapter
+  participant SDK as SeoriPlatformClient
+  participant ADS as platform-ads
+  participant GMA as AdMob 네이티브
+  participant SSV as AdMob SSV
+  App->>AD: policy
+  AD->>AD: ensure_session — identity adapter로 로그인 보장
+  AD->>SDK: get_ads_policy
+  SDK->>ADS: GET /v1/ads/policy
+  ADS-->>AD: adsEnabled · disabledBy
+  alt allowed false 또는 조회 실패
+    AD-->>App: 광고 중단 — fail-closed
+  end
+  App->>AD: create_admob_claim request_id · placement · reward
+  AD->>SDK: create_reward_claim
+  SDK->>ADS: POST /v1/ads/reward-claims
+  ADS-->>AD: claim — accepted · admobSsv
+  AD->>AD: claim 참조를 로컬에 저장
+  App->>AD: ssv_options request_id
+  AD-->>App: custom_data · user_id
+  App->>GMA: 보상형 광고 표시 — ServerSideVerificationOptions
+  GMA->>SSV: 시청 완료
+  SSV->>ADS: GET /v1/ads/admob/ssv/appId — 서명된 콜백
+  ADS->>ADS: 서명 검증 · 한도 재판정 → confirmed · server_verified
+  App->>AD: recover_admob_claim request
+  AD->>SDK: get_reward_claim
+  SDK->>ADS: GET /v1/ads/reward-claims/claimId
+  ADS-->>AD: state · assurance
+  alt confirmed 또는 delivered 이고 server_verified
+    AD-->>App: verified
+    App->>App: 로컬 exactly-once 보상 지급
+    App->>AD: acknowledge request_id
+    AD->>SDK: ack_reward_claim
+    SDK->>ADS: POST /v1/ads/reward-claims/claimId/ack
+    ADS-->>AD: delivered
+  else expired
+    AD-->>App: failed — discard_unsettled_claim으로 정리
+  else 그 외
+    AD-->>App: pending — 다음 기회에 recover 재호출
+  end
+```
+
+### AppsInToss — 클라이언트 확인
+
+AppsInToss 광고는 SSV가 없어 앱이 `confirm_reward_claim`으로 transaction_id를 보고합니다.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant App as 앱 — AppsInToss
+  participant SDK as Platform SDK
+  participant ADS as platform-ads
+  participant AIT as AppsInToss 광고 SDK
+  App->>SDK: create_reward_claim provider apps_in_toss
+  SDK->>ADS: POST /v1/ads/reward-claims
+  ADS-->>SDK: claim — state accepted
+  App->>AIT: 보상형 광고 표시
+  AIT-->>App: 보상 완료 · transactionId
+  App->>SDK: confirm_reward_claim claim_id · transaction_id
+  SDK->>ADS: POST /v1/ads/reward-claims/claimId/confirm
+  ADS->>ADS: provider가 apps_in_toss인지 확인 · transactionId 해시 · 한도 재판정
+  ADS-->>SDK: confirmed · client_confirmed
+  App->>App: 로컬 exactly-once 보상 지급
+  App->>SDK: ack_reward_claim claim_id
+  SDK->>ADS: POST /v1/ads/reward-claims/claimId/ack
+  ADS-->>SDK: delivered
+```
+
 ## Presence (opt-in)
 
 `presence_enabled: true`이고 레지스트리에 `features.presence`가 켜진 앱만 heartbeat를
 보냅니다. 제품 요청과 별도 `HTTPRequest`를 쓰고, edge timeout 2초·token timeout 5초
 안에서 끝나며 실패를 인증·결제 흐름에 전달하지 않습니다. Godot focus-in은 자동
 감지하고, host가 별도 foreground 이벤트를 주면 `resume_presence()`를 부릅니다.
+
+```mermaid
+sequenceDiagram
+  participant SDK as Platform SDK — Presence
+  participant ING as platform-ingest
+  participant EDGE as presence edge — RPI
+  SDK->>ING: POST /v1/presence/token — 익명 세션 ID
+  alt enabled false 또는 발급기 미준비
+    ING-->>SDK: enabled false — 5분 뒤 다시 bootstrap
+  else
+    ING-->>SDK: 단기 토큰 · edgeUrl
+    loop 60초 주기 · 실패 시 최대 5분 backoff
+      SDK->>EDGE: POST /v1/presence/heartbeat — sequence · platform · appVersion
+      EDGE-->>SDK: 200 또는 Retry-After
+    end
+  end
+  Note over SDK: 실패를 던지지도 outbox에 넣지도 않는다
+```
 
 ## 제약
 

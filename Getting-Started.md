@@ -2,6 +2,46 @@
 
 처음 붙이는 사람을 위한 최단 경로입니다. 로그인 → 이벤트 한 건 전송까지가 목표입니다.
 
+## 전체 그림
+
+앱은 SDK 하나만 알면 됩니다. SDK가 역할별 서비스로 나눠 보내고, 마켓·AdMob·백오피스는
+서버 쪽에서 붙습니다.
+
+```mermaid
+flowchart LR
+  subgraph Client["앱"]
+    SDK["Platform SDK<br/>TypeScript 또는 GDScript"]
+  end
+  subgraph Roles["Cloud Run — asia-northeast3"]
+    API["platform-api<br/>세션 · 설정 · 계정 연결"]
+    IAP["platform-iap<br/>결제 검증 · 마켓 자격증명 격리"]
+    INGEST["platform-ingest<br/>이벤트 · presence 토큰"]
+    ADS["platform-ads<br/>광고 정책 · reward claim"]
+    ADMIN["platform-admin<br/>운영 API — Google OIDC 전용"]
+    WORKER["platform-worker<br/>마켓 완료 재시도"]
+  end
+  FS[("Firestore<br/>사용자 매핑 · IAP 원장 · 레지스트리")]
+  MARKET["Google Play · App Store · AppsInToss"]
+  ADMOB["AdMob SSV"]
+  EDGE["presence edge — RPI"]
+  BO["Backoffice"]
+  SDK --> API
+  SDK --> IAP
+  SDK --> INGEST
+  SDK --> ADS
+  SDK -.->|opt-in heartbeat| EDGE
+  API --> FS
+  IAP --> FS
+  INGEST --> FS
+  ADS --> FS
+  WORKER --> FS
+  ADMIN --> FS
+  IAP -->|구매 확인| MARKET
+  MARKET -->|환불 웹훅| IAP
+  ADMOB -->|SSV 콜백| ADS
+  BO -->|OIDC| ADMIN
+```
+
 ## 1. 사전 준비
 
 | 항목 | 필요한 것 |
